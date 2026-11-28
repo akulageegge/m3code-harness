@@ -173,6 +173,7 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import {
   QUEUE_HOLD_RETRY_DELAYS_MS,
+  queueHoldEpisodeId,
   queueHoldRetryEffect,
   queueHoldRetryEffectId,
 } from "./QueueHoldResume.ts";
@@ -2682,19 +2683,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           failedRun && failedRunId !== undefined && failedRun.id === failedRunId
             ? latestRootProviderFailure(failedRun, projection.turnItems)
             : null;
+        const holdEpisodeId =
+          providerFailed && failedRunId !== undefined
+            ? queueHoldEpisodeId(projection.runs, failedRunId)
+            : undefined;
         let holdRetries: number | undefined;
-        if (providerFailed) {
+        if (providerFailed && holdEpisodeId !== undefined) {
           holdRetries = QUEUE_HOLD_RETRY_DELAYS_MS.length + 1;
           for (let attempt = 1; attempt <= QUEUE_HOLD_RETRY_DELAYS_MS.length; attempt++) {
-            const existing = yield* effectOutbox.get(queueHoldRetryEffectId(threadId, attempt));
+            const existing = yield* effectOutbox.get(
+              queueHoldRetryEffectId(threadId, holdEpisodeId, attempt),
+            );
             if (Option.isNone(existing)) {
               holdRetries = attempt;
+              break;
+            }
+            if (
+              existing.value.status === "pending" ||
+              existing.value.status === "running" ||
+              (existing.value.request.type === "queue-hold.retry" &&
+                existing.value.request.failedRunId === failedRunId)
+            ) {
+              holdRetries = undefined;
               break;
             }
           }
         }
         const holdRetryEffect =
           providerFailed &&
+          failedRunId !== undefined &&
+          holdEpisodeId !== undefined &&
           rootFailure !== null &&
           rootFailure.retryable !== false &&
           (rootFailure.class === "provider_error" ||
@@ -2705,11 +2723,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? [
                 queueHoldRetryEffect({
                   threadId,
+                  episodeId: holdEpisodeId,
                   failedRunId,
                   attempt: holdRetries,
                   now,
                   commandId: CommandId.make(
-                    `command:system:queue-hold-retry:${threadId}:${holdRetries}`,
+                    `command:system:queue-hold-retry:${threadId}:${holdEpisodeId}:${holdRetries}`,
                   ),
                 }),
               ]

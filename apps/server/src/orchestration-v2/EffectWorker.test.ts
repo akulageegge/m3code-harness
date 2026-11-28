@@ -35,7 +35,11 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
-import { QUEUE_HOLD_RETRY_DELAYS_MS } from "./QueueHoldResume.ts";
+import {
+  QUEUE_HOLD_RETRY_DELAYS_MS,
+  queueHoldRetryEffectId,
+  queueHoldRetryResumeCommandId,
+} from "./QueueHoldResume.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -845,13 +849,16 @@ it.effect.each([3, 4])(
       );
     }),
 );
-const holdRetryEffect = (attempt: number): EffectOutbox.OrchestrationEffectV2 => {
-  const iso = new Date(0).toISOString();
+const holdRetryEffect = (
+  attempt: number,
+  episodeId: RunId = RunId.make("run:failed-episode-1"),
+): EffectOutbox.OrchestrationEffectV2 => {
+  const iso = DateTime.formatIso(DateTime.makeUnsafe(0));
   return {
-    id: `effect:queue-hold-retry:${threadId}:${attempt}`,
-    commandId: CommandId.make(`command:queue-hold-retry:${threadId}:${attempt}`),
+    id: queueHoldRetryEffectId(threadId, episodeId, attempt),
+    commandId: CommandId.make(`command:queue-hold-retry:${threadId}:${episodeId}:${attempt}`),
     threadId,
-    request: { type: "queue-hold.retry", attempt },
+    request: { type: "queue-hold.retry", attempt, failedRunId: episodeId },
     status: "running",
     attemptCount: 1,
     availableAt: iso,
@@ -910,13 +917,57 @@ const holdTest = (name: string, heldCount: number, expect: ReadonlyArray<string>
     }),
   );
 
-holdTest(
-  "a held-queue retry resumes the queue the way a user's Resume does",
-  1,
-  ["queue.resume"],
-);
-holdTest(
-  "a released hold on the final attempt stays silent",
-  0,
-  [],
+holdTest("a held-queue retry resumes the queue the way a user's Resume does", 1, ["queue.resume"]);
+holdTest("a released hold on the final attempt stays silent", 0, []);
+
+it.effect("two hold episodes at attempt 1 dispatch distinct queue.resume commandIds", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const instanceId = ProviderInstanceId.make("codex");
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const commandIds = yield* Ref.make<ReadonlyArray<string>>([]);
+    const held: OrchestrationV2Run[] = [
+      {
+        id: RunId.make("run:held-queued"),
+        threadId,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model: "model:test" },
+        providerThreadId,
+        userMessageId: MessageId.make("message:held-queued"),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "queued" as const,
+        queueHeld: true,
+        requestedAt: now,
+        startedAt: null,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    ];
+    const layer = layerExecutorFor({
+      events,
+      heldQueuedRuns: held,
+      threads: {
+        dispatch: (command) =>
+          Ref.update(commandIds, (current) => [...current, command.commandId]).pipe(
+            Effect.as({ sequence: 1, storedEvents: [] }),
+          ),
+      },
+    });
+    const first = holdRetryEffect(1, RunId.make("run:failed-episode-1"));
+    const second = holdRetryEffect(1, RunId.make("run:failed-episode-2"));
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute(first);
+      yield* executor.execute(second);
+    }).pipe(Effect.provide(layer));
+    const dispatched = yield* Ref.get(commandIds);
+    assert.deepEqual(dispatched, [
+      queueHoldRetryResumeCommandId(first.id),
+      queueHoldRetryResumeCommandId(second.id),
+    ]);
+    assert.notEqual(dispatched[0], dispatched[1]);
+  }),
 );

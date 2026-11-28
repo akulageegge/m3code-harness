@@ -25,6 +25,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { queueHoldRetryResumeCommandId } from "./QueueHoldResume.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
@@ -39,7 +40,6 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 ) {}
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
-
 
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
@@ -154,6 +154,7 @@ export const layerExecutor: Layer.Layer<
     // retry clears the holds the way a user's Resume does and starts the queue again; the
     // next failure re-holds and, past the ladder, waits for a person.
     const retryHeldQueueStart = (input: {
+      readonly effectId: string;
       readonly threadId: ThreadId;
       readonly attempt: number;
       readonly failedRunId: RunId | undefined;
@@ -163,9 +164,7 @@ export const layerExecutor: Layer.Layer<
           held.length > 0
             ? threads.dispatch({
                 type: "queue.resume" as const,
-                commandId: CommandId.make(
-                  `command:system:queue-hold-retry:${input.threadId}:${input.attempt}`,
-                ),
+                commandId: queueHoldRetryResumeCommandId(input.effectId),
                 threadId: input.threadId,
               })
             : // The hold released while this retry waited: a user's Resume or a newer run got
@@ -271,6 +270,7 @@ export const layerExecutor: Layer.Layer<
             );
           case "queue-hold.retry":
             return retryHeldQueueStart({
+              effectId: effect.id,
               threadId: effect.threadId,
               attempt: effect.request.attempt,
               failedRunId: effect.request.failedRunId,

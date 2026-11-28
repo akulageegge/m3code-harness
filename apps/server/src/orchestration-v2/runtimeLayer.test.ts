@@ -78,6 +78,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { queueHoldRetryEffectId } from "./QueueHoldResume.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
@@ -9518,6 +9519,241 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(shell?.status, "failed");
         assert.equal(shell?.lastErrorClass, "usage_limit");
       }),
+  );
+
+  it.effect("scopes queue-hold retry ladder per failure episode across a thread's lifetime", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = ThreadId.make("runtime-layer-queue-hold-retry-episodes");
+      const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Queue-hold retry episodes",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+
+      const send = (key: string, start: boolean) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:message:${key}`),
+          threadId,
+          messageId: messageId(key),
+          text: key,
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: start ? "start_immediately" : "queue_after_active" },
+        });
+
+      const runFor = (key: string) =>
+        Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => {
+          const run = runs.find((candidate) => candidate.userMessageId === messageId(key));
+          assert.isDefined(run);
+          return run;
+        });
+
+      const failRunAndAwaitHold = (activeKey: string, heldKey: string) =>
+        Effect.gen(function* () {
+          const active = yield* runFor(activeKey);
+          const queued = yield* runFor(heldKey);
+          assert.isNotNull(active.rootNodeId);
+          const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+          const heldFiber = yield* eventSink.stream({ threadId, afterSequence }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === queued.id &&
+                stored.event.payload.queueHeld === true,
+            ),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("1 second");
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:${activeKey}:error`),
+                type: "turn-item.updated",
+                threadId,
+                runId: active.id,
+                nodeId: active.rootNodeId,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:${activeKey}:error`),
+                  type: "error",
+                  threadId,
+                  runId: active.id,
+                  nodeId: active.rootNodeId,
+                  providerThreadId: active.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: "Provider failure",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "provider_error",
+                    message: "Transient provider error.",
+                    code: "provider_failed",
+                    retryable: true,
+                  },
+                },
+              },
+              {
+                id: EventId.make(`${threadId}:${activeKey}:failed`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                nodeId: active.rootNodeId,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: now,
+                payload: { ...active, status: "failed", completedAt: now },
+              },
+            ],
+          });
+          yield* Fiber.join(heldFiber);
+          return active;
+        });
+
+      // Episode 1: exhaust the 30s / 2m / 5m retry ladder across four consecutive failures.
+      yield* send("e1-r1", true);
+      yield* send("e1-q1", false);
+      yield* send("e1-q2", false);
+      yield* send("e1-q3", false);
+      yield* send("e1-q4", false);
+      yield* worker.drain();
+
+      const e1Root = yield* failRunAndAwaitHold("e1-r1", "e1-q1");
+      const e1Attempt1 = Option.getOrUndefined(
+        yield* outbox.get(queueHoldRetryEffectId(threadId, e1Root.id, 1)),
+      );
+      assert.isDefined(e1Attempt1);
+      assert.deepEqual(e1Attempt1.request, {
+        type: "queue-hold.retry",
+        attempt: 1,
+        failedRunId: e1Root.id,
+      });
+
+      yield* TestClock.adjust("31 seconds");
+      yield* worker.drain();
+      assert.equal((yield* runFor("e1-q1")).status, "starting");
+
+      const e1Second = yield* failRunAndAwaitHold("e1-q1", "e1-q2");
+      const e1Attempt2 = Option.getOrUndefined(
+        yield* outbox.get(queueHoldRetryEffectId(threadId, e1Root.id, 2)),
+      );
+      assert.isDefined(e1Attempt2);
+      assert.deepEqual(e1Attempt2.request, {
+        type: "queue-hold.retry",
+        attempt: 2,
+        failedRunId: e1Second.id,
+      });
+
+      yield* TestClock.adjust("2 minutes");
+      yield* worker.drain();
+      assert.equal((yield* runFor("e1-q2")).status, "starting");
+
+      const e1Third = yield* failRunAndAwaitHold("e1-q2", "e1-q3");
+      const e1Attempt3 = Option.getOrUndefined(
+        yield* outbox.get(queueHoldRetryEffectId(threadId, e1Root.id, 3)),
+      );
+      assert.isDefined(e1Attempt3);
+      assert.deepEqual(e1Attempt3.request, {
+        type: "queue-hold.retry",
+        attempt: 3,
+        failedRunId: e1Third.id,
+      });
+
+      yield* TestClock.adjust("5 minutes");
+      yield* worker.drain();
+      assert.equal((yield* runFor("e1-q3")).status, "starting");
+
+      // Past the ladder: fourth consecutive failure holds e1-q4 for a person with no attempt 4.
+      yield* failRunAndAwaitHold("e1-q3", "e1-q4");
+      assert.isTrue(
+        Option.isNone(yield* outbox.get(queueHoldRetryEffectId(threadId, e1Root.id, 4))),
+      );
+      yield* TestClock.adjust("10 minutes");
+      yield* worker.drain();
+      const heldForPerson = yield* runFor("e1-q4");
+      assert.equal(heldForPerson.status, "queued");
+      assert.isTrue(heldForPerson.queueHeld);
+
+      // A person resumes the thread and the resumed run completes cleanly.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${threadId}:user-resume`),
+        threadId,
+      });
+      yield* worker.drain();
+      const recovered = yield* runFor("e1-q4");
+      assert.equal(recovered.status, "starting");
+      yield* TestClock.adjust("1 second");
+      const recoveredAt = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:e1-q4:completed`),
+            type: "run.updated",
+            threadId,
+            runId: recovered.id,
+            ...(recovered.rootNodeId === null ? {} : { nodeId: recovered.rootNodeId }),
+            providerInstanceId: recovered.providerInstanceId,
+            occurredAt: recoveredAt,
+            payload: { ...recovered, status: "completed", completedAt: recoveredAt },
+          },
+        ],
+      });
+      yield* worker.drain();
+
+      // Episode 2 on the same thread: must get a fresh attempt 1 and auto-resume after 30s.
+      yield* send("e2-r1", true);
+      yield* send("e2-q1", false);
+      yield* worker.drain();
+
+      const e2Root = yield* failRunAndAwaitHold("e2-r1", "e2-q1");
+      assert.notEqual(e2Root.id, e1Root.id);
+      const e2Attempt1 = Option.getOrUndefined(
+        yield* outbox.get(queueHoldRetryEffectId(threadId, e2Root.id, 1)),
+      );
+      assert.isDefined(
+        e2Attempt1,
+        "second hold episode in the same thread must enqueue attempt 1 instead of reusing exhausted episode 1 ids",
+      );
+      assert.deepEqual(e2Attempt1.request, {
+        type: "queue-hold.retry",
+        attempt: 1,
+        failedRunId: e2Root.id,
+      });
+
+      yield* TestClock.adjust("31 seconds");
+      yield* worker.drain();
+      assert.equal(
+        (yield* runFor("e2-q1")).status,
+        "starting",
+        "second hold episode attempt 1 must dispatch a fresh queue.resume commandId and start the queued run",
+      );
+    }),
   );
 
   // A thread fed by agent messages, with helpers to end its runs as a provider would.
